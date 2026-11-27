@@ -7,6 +7,7 @@ Ba chức năng chính:
   - read   : mở 1 paper (URL / DOI / arXiv id) bằng Chromium headless, trích metadata,
              abstract, các mục (section), tài liệu tham khảo; tự đọc PDF nếu truy cập được
   - pdf    : tải và trích văn bản từ 1 file PDF công khai
+  - download: tìm và tải file PDF gốc của 1 paper (bản nhà xuất bản hoặc bản open access hợp pháp)
 
 Nguyên tắc:
   - Chỉ đọc nội dung công khai / open access. KHÔNG vượt paywall, KHÔNG giải CAPTCHA.
@@ -53,7 +54,7 @@ NAV_TIMEOUT_MS = int(os.getenv("PAPER_READER_TIMEOUT_MS", "45000"))
 BLOCK_PATTERNS = re.compile(
     r"just a moment|attention required|captcha|are you a robot|verify you are human|"
     r"access denied|unusual traffic|bot detection|pardon our interruption|"
-    r"problem providing the content you requested|request could not be satisfied",
+    r"problem providing the content you requested|request could not be satisfied|client challenge",
     re.I,
 )
 PAYWALL_PATTERNS = re.compile(
@@ -456,17 +457,40 @@ def _first(metas: dict, *keys: str) -> str | None:
     return None
 
 
+MAX_PDF_BYTES = int(os.getenv("PAPER_READER_MAX_PDF_MB", "50")) * 1024 * 1024
+DOWNLOAD_BUDGET_S = float(os.getenv("PAPER_READER_DOWNLOAD_BUDGET_S", "45"))
+
+
+async def _fetch_pdf_bytes(ctx: BrowserContext, url: str, timeout_ms: int = NAV_TIMEOUT_MS) -> dict:
+    """Tải file qua context của trình duyệt (dùng chung cookie). Chỉ nhận khi đúng là PDF thật.
+    Lỗi mạng / timeout trả về ok=False (không raise) để còn thử link khác."""
+    await _throttle(url)
+    try:
+        resp = await ctx.request.get(url, timeout=timeout_ms, max_redirects=10)
+        body = await resp.body()
+    except PWError as e:
+        return {"ok": False, "url": url, "status": None, "error": f"Lỗi mạng: {str(e).splitlines()[0]}"}
+    ctype = resp.headers.get("content-type", "")
+    if resp.status >= 400 or (b"%PDF" not in body[:1024]):
+        head = body[:4000].decode("utf-8", "ignore")
+        blocked = bool(BLOCK_PATTERNS.search(head))
+        return {"ok": False, "url": url, "status": resp.status, "content_type": ctype, "blocked": blocked,
+                "error": "Bị chặn bởi lớp kiểm tra chống bot (không vượt)." if blocked
+                else "Không lấy được file PDF (có thể bị paywall hoặc chặn)."}
+    if len(body) > MAX_PDF_BYTES:
+        return {"ok": False, "url": url, "status": resp.status,
+                "error": f"File PDF quá lớn ({len(body) // 1048576}MB > {MAX_PDF_BYTES // 1048576}MB)."}
+    return {"ok": True, "url": url, "final_url": resp.url, "content": body}
+
+
 async def _fetch_pdf_text(ctx: BrowserContext, url: str, max_chars: int) -> dict:
-    """Tải PDF qua context của trình duyệt (dùng chung cookie) rồi trích văn bản bằng pypdf."""
+    """Tải PDF rồi trích văn bản bằng pypdf."""
     from pypdf import PdfReader  # import muộn để không bắt buộc khi chỉ search
 
-    await _throttle(url)
-    resp = await ctx.request.get(url, timeout=NAV_TIMEOUT_MS, max_redirects=10)
-    ctype = resp.headers.get("content-type", "")
-    body = await resp.body()
-    if resp.status >= 400 or (b"%PDF" not in body[:1024]):
-        return {"ok": False, "url": url, "status": resp.status, "content_type": ctype,
-                "error": "Không lấy được file PDF (có thể bị paywall hoặc chặn)."}
+    got = await _fetch_pdf_bytes(ctx, url)
+    if not got["ok"]:
+        return got
+    body = got["content"]
     reader = PdfReader(io.BytesIO(body))
     parts, total = [], 0
     for p in reader.pages:
@@ -702,6 +726,133 @@ async def read_pdf(url: str, max_chars: int = 60000, bm: BrowserManager | None =
 
 
 # ---------------------------------------------------------------------------
+# DOWNLOAD: tải file PDF gốc của bài báo
+# ---------------------------------------------------------------------------
+def _safe_filename(doi: str | None, title: str | None, url: str) -> str:
+    """Tên file ASCII an toàn: ưu tiên DOI, rồi tiêu đề, rồi đoạn cuối URL."""
+    base = doi or title or urlparse(url).path.rstrip("/").rsplit("/", 1)[-1] or "paper"
+    base = re.sub(r"[^A-Za-z0-9._-]+", "_", base.replace("/", "_")).strip("._")[:120] or "paper"
+    return base if base.lower().endswith(".pdf") else base + ".pdf"
+
+
+async def _pdf_candidates(ctx: BrowserContext, url: str, target: str) -> tuple[list[dict], dict]:
+    """Liệt kê các link PDF có thể tải (theo thứ tự ưu tiên) + metadata cơ bản."""
+    meta: dict[str, Any] = {"doi": extract_doi(target) or extract_doi(url), "title": None}
+    cands: list[dict] = []
+
+    if re.search(r"\.pdf($|\?)", url, re.I) or "arxiv.org/pdf/" in url:
+        return [{"url": url, "source": "direct"}], meta
+    if "arxiv.org/abs/" in url:
+        cands.append({"url": url.replace("/abs/", "/pdf/"), "source": "arxiv"})
+
+    # 1) Link PDF do chính nhà xuất bản khai báo trên trang bài báo
+    try:
+        await _throttle(url)
+        page = await ctx.new_page()
+        await page.goto(url, wait_until="domcontentloaded", timeout=25000)
+        if re.search(r"linkinghub\.elsevier\.com|/retrieve/pii/", page.url):
+            await _settle(page)  # chỉ chờ khi có chuyển hướng bằng JS; thẻ meta có sẵn ngay khi DOM tải xong
+        info = await page.evaluate(
+            """() => {
+              const m = n => document.querySelector(`meta[name="${n}"]`)?.content || null;
+              return {pdf: m('citation_pdf_url'), doi: m('citation_doi') || m('dc.identifier'),
+                      title: m('citation_title') || document.title, final: location.href,
+                      body: document.body ? document.body.innerText.slice(0, 3000) : ''};
+            }"""
+        )
+        if not BLOCK_PATTERNS.search(info["title"] or "") and not (
+            len(info["body"]) < 2000 and BLOCK_PATTERNS.search(info["body"])
+        ):
+            meta["title"] = info["title"]
+            meta["doi"] = meta["doi"] or extract_doi(info["doi"]) or extract_doi(info["final"])
+            if info["pdf"]:
+                cands.append({"url": info["pdf"], "source": "publisher"})
+        else:
+            meta["blocked"] = True
+    except PWError as e:
+        meta["page_error"] = str(e).splitlines()[0]
+
+    # 2) Bản open access hợp pháp (repository, preprint) từ OpenAlex
+    if meta["doi"]:
+        work = await _openalex_work(meta["doi"])
+        if work:
+            meta["title"] = meta["title"] or work.get("display_name")
+            locs = [work.get("best_oa_location") or {}] + (work.get("locations") or [])
+            for loc in locs:
+                if loc.get("is_oa") and loc.get("pdf_url"):
+                    host = (loc.get("source") or {}).get("display_name") or "open access"
+                    cands.append({"url": loc["pdf_url"], "source": f"openalex: {host}",
+                                  "version": loc.get("version")})
+
+    seen, uniq = set(), []
+    for c in cands:
+        if c["url"] not in seen:
+            seen.add(c["url"])
+            uniq.append(c)
+    return uniq, meta
+
+
+async def download_pdf(target: str, bm: BrowserManager | None = None, link_only: bool = False) -> dict:
+    """Tìm và tải file PDF của 1 bài báo (URL / DOI / arXiv id).
+
+    Trả về {"ok": True, "content": bytes, "filename", "pdf_url", "source", "size", ...}
+    hoặc {"ok": False, "error", "tried": [...]} — chỉ tải bản công khai, không vượt paywall.
+    link_only=True: chỉ tìm link PDF tải được, không trả nội dung file.
+    """
+    url = normalize_target(target)
+    own_bm = bm is None
+    bm = bm or BrowserManager()
+    try:
+        ctx = await bm.new_context()
+    except RuntimeError as e:
+        if own_bm:
+            await bm.close()
+        return {"ok": False, "input": target, "error": str(e)}
+    tried: list[dict] = []
+    deadline = time.monotonic() + DOWNLOAD_BUDGET_S
+    try:
+        cands, meta = await _pdf_candidates(ctx, url, target)
+        for c in cands:
+            left = deadline - time.monotonic()
+            if left < 5:  # hết ngân sách thời gian (Vercel giới hạn 60s/request)
+                tried.append({"url": c["url"], "source": c["source"], "status": None,
+                              "error": "Bỏ qua: hết thời gian cho phép."})
+                continue
+            got = await _fetch_pdf_bytes(ctx, c["url"], timeout_ms=int(min(20, left) * 1000))
+            if got["ok"]:
+                content = got["content"]
+                res = {
+                    "ok": True, "input": target, "pdf_url": c["url"], "source": c["source"],
+                    "version": c.get("version"), "doi": meta["doi"], "title": meta["title"],
+                    "size": len(content), "filename": _safe_filename(meta["doi"], meta["title"], c["url"]),
+                    "tried": tried,
+                }
+                if not link_only:
+                    res["content"] = content
+                return res
+            tried.append({"url": c["url"], "source": c["source"], "status": got.get("status"),
+                          "error": got.get("error")})
+        # Nguồn open access (OpenAlex) hoặc nguồn trả lỗi kiểu chặn bot -> bài có bản công khai nhưng
+        # không tải tự động được; trả link để người dùng tự tải trên trình duyệt thường.
+        blocked = [t for t in tried if t.get("status") in (403, 418, 429, 503) or "chống bot" in (t.get("error") or "")]
+        oa_links = [t["url"] for t in tried if t["source"].startswith(("openalex", "arxiv", "direct"))]
+        if not cands:
+            err = ("Trang bài báo chặn truy cập tự động và không tìm thấy bản open access."
+                   if meta.get("blocked") else "Không tìm thấy link PDF nào cho bài này.")
+        elif blocked or oa_links:
+            err = ("Bài có bản PDF công khai nhưng các nguồn đều chặn tải tự động hoặc đang lỗi. "
+                   "Tool không vượt lớp chặn — hãy tải tay qua 'manual_links', hoặc dùng /read để đọc nội dung HTML.")
+        else:
+            err = "Không tìm được bản PDF công khai cho bài này (có thể là bài trả phí)."
+        return {"ok": False, "input": target, "doi": meta["doi"], "title": meta["title"], "error": err,
+                "manual_links": [t["url"] for t in tried], "tried": tried}
+    finally:
+        await ctx.close()
+        if own_bm:
+            await bm.close()
+
+
+# ---------------------------------------------------------------------------
 # Xuất Markdown cho LLM đọc
 # ---------------------------------------------------------------------------
 def to_markdown(data: dict) -> str:
@@ -777,9 +928,24 @@ def main() -> None:
     p.add_argument("url")
     p.add_argument("--max-chars", type=int, default=60000)
 
+    d = sub.add_parser("download", help="Tải file PDF của 1 paper (URL / DOI / arXiv id)")
+    d.add_argument("target")
+    d.add_argument("--out", default=".", help="Thư mục lưu file (mặc định: thư mục hiện tại)")
+
     for x in (s, r, p):
         x.add_argument("--format", choices=["json", "md"], default="json")
     a = ap.parse_args()
+
+    if a.cmd == "download":
+        res = asyncio.run(download_pdf(a.target))
+        if res.get("ok"):
+            os.makedirs(a.out, exist_ok=True)
+            path = os.path.join(a.out, res["filename"])
+            with open(path, "wb") as f:
+                f.write(res.pop("content"))
+            res["saved_to"] = os.path.abspath(path)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        sys.exit(0 if res.get("ok") else 1)
 
     if a.cmd == "search":
         data = asyncio.run(search(a.query, a.limit, a.sources.split(","), a.year_from, a.oa_only))

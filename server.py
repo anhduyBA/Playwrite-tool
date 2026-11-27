@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager
 
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 
 import paper_reader as pr
@@ -73,7 +73,7 @@ class PdfReq(BaseModel):
 @app.get("/health")
 async def health():
     return {"ok": True, "service": "paper-reader", "browser_mode": bm.mode,
-            "docs": "/docs", "endpoints": ["/search", "/read", "/pdf"]}
+            "docs": "/docs", "endpoints": ["/search", "/read", "/pdf", "/download"]}
 
 
 @app.get("/health/browser", dependencies=[Depends(check_key)])
@@ -111,6 +111,48 @@ async def read(req: ReadReq):
 @app.post("/pdf", dependencies=[Depends(check_key)])
 async def pdf(req: PdfReq):
     return await pr.read_pdf(req.url, req.max_chars, bm=shared_bm())
+
+
+class DownloadReq(BaseModel):
+    target: str = Field(..., description="URL, DOI hoặc arXiv id")
+    link_only: bool = Field(False, description="Chỉ trả link PDF tải được (JSON), không trả file")
+
+
+# Vercel giới hạn body response ~4.5MB -> file lớn hơn thì chuyển hướng tới link PDF gốc
+VERCEL_MAX_RESPONSE = 4_400_000
+
+
+async def _download(target: str, link_only: bool):
+    try:
+        res = await pr.download_pdf(target, bm=shared_bm(), link_only=link_only)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if not res.get("ok"):
+        return JSONResponse(res, status_code=404)
+    if link_only:
+        return res
+    content = res.pop("content")
+    headers = {
+        "Content-Disposition": f'attachment; filename="{res["filename"]}"',
+        "X-PDF-Source": res["source"],
+        "X-PDF-Url": res["pdf_url"],
+    }
+    if pr.serverless_chromium.is_serverless() and len(content) > VERCEL_MAX_RESPONSE:
+        return RedirectResponse(res["pdf_url"], status_code=307, headers=headers)
+    return Response(content, media_type="application/pdf", headers=headers)
+
+
+@app.post("/download", dependencies=[Depends(check_key)])
+async def download(req: DownloadReq):
+    """Tìm và tải file PDF của bài báo. Thành công: trả file application/pdf.
+    Không có bản công khai: 404 kèm danh sách link đã thử."""
+    return await _download(req.target, req.link_only)
+
+
+@app.get("/download", dependencies=[Depends(check_key)])
+async def download_get(target: str, link_only: bool = False):
+    """Như POST /download, tiện để mở thẳng trên trình duyệt: /download?target=1706.03762"""
+    return await _download(target, link_only)
 
 
 if __name__ == "__main__":

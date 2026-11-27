@@ -7,6 +7,7 @@ Tool nhỏ chạy Playwright (Chromium headless) để các AI agent trong pipel
 | `search` | OpenAlex API + arXiv API (nhanh, ổn định) và trang tìm kiếm Springer qua Playwright. Gộp kết quả, loại trùng theo DOI |
 | `read` | Mở paper (URL / DOI / arXiv id) bằng Chromium headless, trích metadata (`citation_*`), abstract, các section, references. Không có toàn văn HTML thì tự đọc PDF. Thiếu metadata thì bổ sung từ OpenAlex |
 | `pdf` | Tải và trích văn bản 1 file PDF công khai |
+| `download` | Tìm và tải **file PDF gốc** của bài báo (URL / DOI / arXiv id): ưu tiên PDF của nhà xuất bản, rồi các bản open access hợp pháp do OpenAlex tìm được |
 
 ## Cài đặt (Windows)
 
@@ -33,6 +34,7 @@ python paper_reader.py read 10.1007/s10462-023-10466-8 --format md
 python paper_reader.py read 1706.03762 --max-chars 30000
 python paper_reader.py read https://link.springer.com/article/10.1007/xxxx --pdf
 python paper_reader.py pdf https://arxiv.org/pdf/1806.01512v1
+python paper_reader.py download 10.1038/s41586-021-03819-2 --out ./papers
 ```
 
 `--format md` trả Markdown để đưa thẳng vào prompt. `json` (mặc định) trả dữ liệu có cấu trúc.
@@ -50,6 +52,24 @@ Server chạy ở `http://127.0.0.1:8765`, có tài liệu Swagger ở `/docs`.
 | `POST /search` | `{"query": "...", "limit": 10, "sources": ["openalex","arxiv","springer"], "year_from": 2021, "oa_only": false, "format": "json"}` |
 | `POST /read` | `{"target": "10.1007/...", "max_chars": 60000, "include_pdf": false, "max_refs": 30, "format": "md"}` |
 | `POST /pdf` | `{"url": "https://.../file.pdf", "max_chars": 60000}` |
+| `POST /download` | `{"target": "10.1038/s41586-021-03819-2", "link_only": false}` |
+| `GET /download?target=...` | Như trên, mở thẳng trên trình duyệt được, ví dụ `/download?target=1706.03762` |
+
+**`/download` trả về gì:**
+
+- **Thành công:** trả file `application/pdf` (header `Content-Disposition` có tên file). Header `X-PDF-Source` và `X-PDF-Url` cho biết file lấy từ đâu.
+- **`link_only: true`:** chỉ trả JSON gồm `pdf_url`, `source`, `size` và `filename`, không trả nội dung file.
+- **Không tải được:** trả `404` kèm JSON, gồm `error` (lý do), `tried` (các link đã thử) và `manual_links` (để tải tay).
+- **File lớn hơn khoảng 4,4MB trên Vercel:** do Vercel giới hạn kích thước response, server trả `307` chuyển hướng tới link PDF gốc. Client cần bật tự đi theo redirect.
+- **Trong n8n:** ở node HTTP Request, đặt *Response Format* = `File` để nhận file PDF dạng binary.
+
+Thử thật ngày 27/11/2026:
+
+| Bài | Kết quả |
+|---|---|
+| arXiv, Nature (open access) | ✅ Tải được PDF gốc trong 4–6 giây |
+| Springer open access, MDPI, PubMed Central | ⛔ Có bản công khai nhưng nguồn chặn tải tự động (Client Challenge / 403), trả `manual_links` |
+| Bài trả phí, Elsevier | ⛔ Không có bản công khai |
 
 Biến môi trường (tuỳ chọn):
 
@@ -67,10 +87,11 @@ Biến môi trường (tuỳ chọn):
 
 **Cách 1: workflow cố định.** Import file [n8n_workflow_example.json](n8n_workflow_example.json): Manual Trigger → Search → tách từng bài → Read (Markdown) → đưa sang node AI viết bài.
 
-**Cách 2: cho AI Agent tự gọi.** Trong node *AI Agent*, thêm 2 tool *HTTP Request Tool*:
+**Cách 2: cho AI Agent tự gọi.** Trong node *AI Agent*, thêm các tool *HTTP Request Tool*:
 
 - `search_papers`: POST `http://127.0.0.1:8765/search`, body `{"query": "{query}", "limit": 8, "oa_only": true, "format": "md"}`
 - `read_paper`: POST `http://127.0.0.1:8765/read`, body `{"target": "{doi_or_url}", "max_chars": 40000, "format": "md"}`
+- (tuỳ chọn) `find_pdf`: POST `http://127.0.0.1:8765/download`, body `{"target": "{doi_or_url}", "link_only": true}` → trả link PDF tải được
 
 Gợi ý đoạn system prompt cho agent "nghiên cứu viên":
 
