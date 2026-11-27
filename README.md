@@ -1,0 +1,183 @@
+# Paper Reader: tìm và đọc bài báo khoa học cho AI agent
+
+Tool nhỏ chạy Playwright (Chromium headless) để các AI agent trong pipeline n8n tự tìm, lọc và đọc paper trên Springer, arXiv, IEEE, Elsevier, MDPI…
+
+| Chức năng | Cách làm |
+|---|---|
+| `search` | OpenAlex API + arXiv API (nhanh, ổn định) và trang tìm kiếm Springer qua Playwright. Gộp kết quả, loại trùng theo DOI |
+| `read` | Mở paper (URL / DOI / arXiv id) bằng Chromium headless, trích metadata (`citation_*`), abstract, các section, references. Không có toàn văn HTML thì tự đọc PDF. Thiếu metadata thì bổ sung từ OpenAlex |
+| `pdf` | Tải và trích văn bản 1 file PDF công khai |
+
+## Cài đặt (Windows)
+
+```powershell
+python -m venv "$env:USERPROFILE\.venvs\paper-reader"
+```
+```powershell
+& "$env:USERPROFILE\.venvs\paper-reader\Scripts\python" -m pip install -r requirements.txt
+```
+```powershell
+& "$env:USERPROFILE\.venvs\paper-reader\Scripts\python" -m playwright install chromium
+```
+
+> Đặt venv ở thư mục ngắn như trên. Đường dẫn quá dài có thể làm pip cài hỏng trên Windows (giới hạn MAX_PATH).
+>
+> Gặp lỗi `Executable doesn't exist ... chrome-headless-shell.exe` thì chạy lại lệnh `playwright install chromium` ở trên, **trên chính terminal sẽ chạy server**.
+
+## Dùng qua CLI
+
+```powershell
+python paper_reader.py search "bearing fault diagnosis transfer learning" --limit 10 --year-from 2021 --oa-only --format md
+python paper_reader.py search "graph neural network" --sources openalex,arxiv,springer
+python paper_reader.py read 10.1007/s10462-023-10466-8 --format md
+python paper_reader.py read 1706.03762 --max-chars 30000
+python paper_reader.py read https://link.springer.com/article/10.1007/xxxx --pdf
+python paper_reader.py pdf https://arxiv.org/pdf/1806.01512v1
+```
+
+`--format md` trả Markdown để đưa thẳng vào prompt. `json` (mặc định) trả dữ liệu có cấu trúc.
+
+## Dùng qua HTTP API (cho n8n)
+
+```powershell
+& "$env:USERPROFILE\.venvs\paper-reader\Scripts\python" server.py
+```
+
+Server chạy ở `http://127.0.0.1:8765`, có tài liệu Swagger ở `/docs`.
+
+| Endpoint | Body JSON |
+|---|---|
+| `POST /search` | `{"query": "...", "limit": 10, "sources": ["openalex","arxiv","springer"], "year_from": 2021, "oa_only": false, "format": "json"}` |
+| `POST /read` | `{"target": "10.1007/...", "max_chars": 60000, "include_pdf": false, "max_refs": 30, "format": "md"}` |
+| `POST /pdf` | `{"url": "https://.../file.pdf", "max_chars": 60000}` |
+
+Biến môi trường (tuỳ chọn):
+
+| Biến | Ý nghĩa | Mặc định |
+|---|---|---|
+| `PAPER_READER_API_KEY` | Bật xác thực, client phải gửi header `X-API-Key` | tắt |
+| `HOST`, `PORT` | Địa chỉ lắng nghe | `127.0.0.1`, `8765` |
+| `PAPER_READER_DELAY` | Số giây tối thiểu giữa 2 request vào cùng 1 domain | `3` |
+| `OPENALEX_MAILTO` | Email cho "polite pool" của OpenAlex, request ổn định hơn | trống |
+| `BROWSER_WS_ENDPOINT` | URL WebSocket (CDP) của trình duyệt từ xa; đặt thì không cần Chromium cục bộ | trống (dùng Chromium local) |
+
+**n8n chạy trong Docker?** Đặt `HOST=0.0.0.0` khi chạy server, bật `PAPER_READER_API_KEY`, và trong n8n gọi `http://host.docker.internal:8765`.
+
+### Gắn vào n8n
+
+**Cách 1: workflow cố định.** Import file [n8n_workflow_example.json](n8n_workflow_example.json): Manual Trigger → Search → tách từng bài → Read (Markdown) → đưa sang node AI viết bài.
+
+**Cách 2: cho AI Agent tự gọi.** Trong node *AI Agent*, thêm 2 tool *HTTP Request Tool*:
+
+- `search_papers`: POST `http://127.0.0.1:8765/search`, body `{"query": "{query}", "limit": 8, "oa_only": true, "format": "md"}`
+- `read_paper`: POST `http://127.0.0.1:8765/read`, body `{"target": "{doi_or_url}", "max_chars": 40000, "format": "md"}`
+
+Gợi ý đoạn system prompt cho agent "nghiên cứu viên":
+
+```
+Bạn có 2 công cụ: search_papers và read_paper.
+1. Dùng search_papers để tìm 5–10 paper liên quan; ưu tiên bài có nhiều trích dẫn, năm gần đây, is_oa = True.
+2. Gọi read_paper với DOI hoặc URL của bài chọn đọc.
+3. Nếu kết quả có "Trạng thái: blocked" hoặc "Truy cập: abstract_only", KHÔNG cố truy cập lại trang đó.
+   Gọi read_paper với link trong mục "Bản open access thay thế" (nếu có), hoặc chỉ dùng abstract.
+4. Chỉ trích dẫn nội dung bạn thực sự đọc được; ghi rõ DOI cho mọi trích dẫn.
+```
+
+## Đọc kết quả `read`
+
+| Trường | Ý nghĩa |
+|---|---|
+| `status` | `ok` / `blocked` (trang chặn bot) / `error` |
+| `access` | `full_text`: có toàn văn (HTML hoặc PDF); `partial`: chỉ một phần; `abstract_only`: bài trả phí |
+| `metadata` | title, authors, doi, journal, publisher, date, pdf_url… |
+| `sections` | `[{heading, text}]`, đã bỏ mục rác (Buy Now, Cite this article…) và references |
+| `pdf` | Văn bản trích từ PDF (khi HTML không có toàn văn hoặc khi gửi `include_pdf`) |
+| `references` | Danh sách tài liệu tham khảo (giới hạn bởi `max_refs`); tổng số ở `references_total` |
+| `oa_alternatives` | Bản open access hợp pháp (repository, preprint) do OpenAlex tìm theo DOI |
+
+## Kết quả thử thật (27/11/2026)
+
+| Nguồn | Kết quả |
+|---|---|
+| Springer, bài OA | ✅ Toàn văn HTML, 169k ký tự, 310 references |
+| Springer, bài trả phí | ✅ Metadata + abstract + references, `access=abstract_only` |
+| arXiv | ✅ Toàn văn qua bản HTML `/html/<id>`; PDF cũng đọc được |
+| IEEE Xplore | ⚠️ Trang render JS nên metadata lấy từ OpenAlex; có trỏ sang bản OA ở repository |
+| ScienceDirect (Elsevier) | ⛔ Elsevier chặn truy cập tự động, trả `blocked` kèm metadata từ OpenAlex |
+| MDPI | ⛔ Trả 403 cho trình duyệt headless, trả `blocked` |
+
+Với nguồn bị chặn, hãy để agent dùng `search` (OpenAlex có `pdf_url` của bản OA) hoặc `oa_alternatives`.
+
+## Deploy
+
+### Vercel: Chromium headless chạy ngay trong hàm
+
+Hàm Python trên Vercel không có sẵn Chromium, nên tool tự lo phần này (module `serverless_chromium.py`):
+
+1. Khi phát hiện biến `VERCEL`, ở cold start tool tải bản Chromium đóng gói cho serverless của dự án [@sparticuz/chromium](https://github.com/Sparticuz/chromium) (v158, khoảng 78MB, có kiểm tra SHA-256).
+2. Giải nén vào `/tmp`: binary Chromium, font, SwiftShader và thư viện hệ thống Amazon Linux 2023.
+3. `lib/libatomic.so.1` (lấy từ gói `libatomic` chính thức của Amazon Linux 2023) được kèm theo cho Node driver của Playwright.
+4. Mỗi request mở và đóng trình duyệt riêng. Các request sau trên cùng instance không phải tải lại Chromium.
+
+Kết quả thử trong container `amazonlinux:2023` có đặt `VERCEL=1`:
+
+| Thao tác | Thời gian |
+|---|---|
+| Cold start (tải + giải nén Chromium + đọc bài Springer) | khoảng 23 giây |
+| Đọc arXiv / search kèm Springer / đọc PDF | 6 / 4 / 1 giây |
+| RAM | khoảng 235MB |
+
+Các bước deploy:
+
+```powershell
+npx vercel login
+```
+```powershell
+npx vercel
+```
+
+Sau đó vào Project Settings → Environment Variables, thêm `PAPER_READER_API_KEY` (nên đặt, nếu không ai biết URL cũng gọi được) và tuỳ chọn `OPENALEX_MAILTO`, rồi chạy `npx vercel --prod`.
+
+Một số lưu ý:
+
+- `maxDuration` đang đặt 60 giây (xem `vercel.json`). Bài dài kèm PDF có thể vượt mức này; khi đó giảm `max_chars` hoặc bỏ `include_pdf`.
+- Chromium serverless (158) cũ hơn bản Playwright 1.65 mong đợi (159) một phiên bản. Đã chạy ổn khi test; nếu sau này lỗi, đổi `SERVERLESS_CHROMIUM_URL` và `SERVERLESS_CHROMIUM_SHA256` sang bản mới hơn.
+- Nếu Chromium trong hàm không chạy được, có thể đặt `BROWSER_WS_ENDPOINT` để dùng trình duyệt từ xa (Browserless…). Biến này được ưu tiên hơn Chromium trong hàm.
+
+### Render / Railway / Fly.io (khuyên dùng cho chạy thật)
+
+Dùng `Dockerfile` có sẵn, đã cài Chromium cùng thư viện hệ thống nên chạy đầy đủ mọi chức năng, không cần trình duyệt từ xa:
+
+```powershell
+docker build -t paper-reader .
+```
+```powershell
+docker run -p 8765:8765 -e PAPER_READER_API_KEY=doi-key-nay paper-reader
+```
+
+### Kiểm tra sau khi deploy
+
+- `GET /health`: server sống, trả về `browser_mode` (`local`, `serverless` hoặc `remote`)
+- `GET /health/browser`: thử mở hoặc kết nối trình duyệt; trả 503 kèm lý do nếu không được
+
+## Cấu trúc thư mục
+
+```
+paper-reader/
+├── paper_reader.py            # lõi + CLI
+├── server.py                  # FastAPI (chạy local / Docker)
+├── serverless_chromium.py     # tải + chạy Chromium trong hàm Vercel
+├── lib/libatomic.so.1         # thư viện cho Node driver trên Vercel
+├── api/index.py               # entry point cho Vercel
+├── vercel.json, .vercelignore
+├── Dockerfile
+├── requirements.txt
+└── n8n_workflow_example.json
+```
+
+## Giới hạn và nguyên tắc
+
+- Tool **không vượt paywall, không giải CAPTCHA, không giả lập né chống bot**. Gặp chặn thì báo `blocked` để agent chuyển nguồn.
+- Mỗi domain được giãn cách 3 giây. Đừng hạ xuống quá thấp vì nhà xuất bản có thể chặn IP.
+- Điều khoản của một số nhà xuất bản (Elsevier, Springer Nature…) hạn chế text-and-data-mining và dùng nội dung để huấn luyện AI. Chỉ đọc để tóm tắt, trích dẫn và nghiên cứu. Ưu tiên bài open access và ghi nguồn đầy đủ.
+- Cần đọc nhiều bài Elsevier hay Springer một cách chính thống thì dùng API TDM chính thức của họ (Elsevier API, Springer Nature API), đăng ký key miễn phí cho mục đích nghiên cứu.

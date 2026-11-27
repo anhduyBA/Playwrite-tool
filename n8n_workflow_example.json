@@ -1,0 +1,70 @@
+{
+  "name": "Paper Reader - Search & Read",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "a1",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://127.0.0.1:8765/search",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\n  \"query\": \"bearing fault diagnosis transfer learning\",\n  \"limit\": 8,\n  \"year_from\": 2021,\n  \"oa_only\": true\n}",
+        "options": { "timeout": 120000 }
+      },
+      "id": "a2",
+      "name": "Search Papers",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [220, 0]
+    },
+    {
+      "parameters": { "fieldToSplitOut": "results", "options": {} },
+      "id": "a3",
+      "name": "Split Results",
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1,
+      "position": [440, 0]
+    },
+    {
+      "parameters": { "maxItems": 3 },
+      "id": "a4",
+      "name": "Top 3",
+      "type": "n8n-nodes-base.limit",
+      "typeVersion": 1,
+      "position": [660, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://127.0.0.1:8765/read",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"target\": \"{{ $json.pdf_url || $json.doi || $json.url }}\",\n  \"max_chars\": 40000,\n  \"max_refs\": 20,\n  \"format\": \"md\"\n}",
+        "options": {
+          "timeout": 180000,
+          "response": { "response": { "responseFormat": "text", "outputPropertyName": "paper_md" } },
+          "batching": { "batch": { "batchSize": 1, "batchInterval": 2000 } }
+        }
+      },
+      "id": "a5",
+      "name": "Read Paper",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [880, 0]
+    }
+  ],
+  "connections": {
+    "Manual Trigger": { "main": [[{ "node": "Search Papers", "type": "main", "index": 0 }]] },
+    "Search Papers": { "main": [[{ "node": "Split Results", "type": "main", "index": 0 }]] },
+    "Split Results": { "main": [[{ "node": "Top 3", "type": "main", "index": 0 }]] },
+    "Top 3": { "main": [[{ "node": "Read Paper", "type": "main", "index": 0 }]] }
+  },
+  "settings": {}
+}

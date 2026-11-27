@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.venv/
+.env
+Dockerfile
+n8n_workflow_example.json
