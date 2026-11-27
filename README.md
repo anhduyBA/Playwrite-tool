@@ -54,6 +54,12 @@ Server chạy ở `http://127.0.0.1:8765`, có tài liệu Swagger ở `/docs`.
 | `POST /pdf` | `{"url": "https://.../file.pdf", "max_chars": 60000}` |
 | `POST /download` | `{"target": "10.1038/s41586-021-03819-2", "link_only": false}` |
 | `GET /download?target=...` | Như trên, mở thẳng trên trình duyệt được, ví dụ `/download?target=1706.03762` |
+| `POST /download/doi` | **Tải theo DOI**: `{"doi": "10.1038/s41586-021-03819-2", "link_only": false}` (chấp nhận cả `https://doi.org/...`) |
+| `GET /download/doi/{doi}` | Ví dụ `/download/doi/10.1038/s41586-021-03819-2` |
+
+Mọi endpoint (trừ `/health`) cần header **`X-API-Key`**. Key do admin tạo ở trang `/admin` (xem mục [Trang quản trị](#trang-quản-trị-admin)). Trên `/docs`, bấm **Authorize** để nhập key.
+
+Mô tả 2 API chính (Search, Download by DOI) dành cho AI agent nằm ở [API_PROMPT.md](API_PROMPT.md), dùng được làm system prompt hoặc tool definition.
 
 **`/download` trả về gì:**
 
@@ -71,17 +77,37 @@ Thử thật ngày 27/11/2026:
 | Springer open access, MDPI, PubMed Central | ⛔ Có bản công khai nhưng nguồn chặn tải tự động (Client Challenge / 403), trả `manual_links` |
 | Bài trả phí, Elsevier | ⛔ Không có bản công khai |
 
-Biến môi trường (tuỳ chọn):
+Biến môi trường (xem mẫu ở [.env.example](.env.example); chạy local thì chép thành `.env`):
 
 | Biến | Ý nghĩa | Mặc định |
 |---|---|---|
-| `PAPER_READER_API_KEY` | Bật xác thực, client phải gửi header `X-API-Key` | tắt |
+| `ADMIN_USERNAME`, `ADMIN_PASSWORD` | Tài khoản đăng nhập trang `/admin` | trống (tắt trang admin) |
+| `SESSION_SECRET` | Chuỗi bí mật ≥ 32 ký tự để ký cookie đăng nhập | sinh tạm (phiên mất khi restart) |
+| `KV_REST_API_URL`, `KV_REST_API_TOKEN` | Upstash Redis: lưu API key, cấu hình, bộ đếm rate limit. **Bắt buộc trên Vercel** | trống (local: `data/store.json`) |
+| `PAPER_READER_API_KEY` | Key "master" luôn hợp lệ, không cần tạo trên `/admin` | trống |
 | `HOST`, `PORT` | Địa chỉ lắng nghe | `127.0.0.1`, `8765` |
 | `PAPER_READER_DELAY` | Số giây tối thiểu giữa 2 request vào cùng 1 domain | `3` |
 | `OPENALEX_MAILTO` | Email cho "polite pool" của OpenAlex, request ổn định hơn | trống |
 | `BROWSER_WS_ENDPOINT` | URL WebSocket (CDP) của trình duyệt từ xa; đặt thì không cần Chromium cục bộ | trống (dùng Chromium local) |
 
-**n8n chạy trong Docker?** Đặt `HOST=0.0.0.0` khi chạy server, bật `PAPER_READER_API_KEY`, và trong n8n gọi `http://host.docker.internal:8765`.
+**n8n chạy trong Docker?** Đặt `HOST=0.0.0.0` khi chạy server và trong n8n gọi `http://host.docker.internal:8765`.
+
+## Trang quản trị (/admin)
+
+Mở `/admin/login`, đăng nhập bằng `ADMIN_USERNAME` / `ADMIN_PASSWORD` cùng mã CAPTCHA trong ảnh.
+
+| Chức năng | Mô tả |
+|---|---|
+| **Giới hạn request** | Số request tối đa **mỗi giây cho mỗi API key**. Vượt mức, API trả `429` kèm `Retry-After: 1`. Mọi response có header `X-RateLimit-Limit` / `X-RateLimit-Remaining` |
+| **Bắt buộc API key** | Bật (mặc định): không có key thì `401`. Tắt: ai cũng gọi được, giới hạn tính theo IP |
+| **Tạo API key** | Mỗi bên thứ 3 một key, có thể đặt giới hạn riêng (req/s). Key dạng `pr_…` **chỉ hiện 1 lần**; server chỉ lưu SHA-256 |
+| **Khoá / Mở / Xoá key** | Khoá là chặn ngay, không cần deploy lại. Cột "Số request" đếm lượt gọi của từng key |
+
+Bảo mật:
+- **Đăng nhập:** thông tin so sánh với biến môi trường bằng thời gian hằng, giới hạn 10 lần thử mỗi 5 phút cho mỗi IP.
+- **CAPTCHA:** ảnh SVG tự sinh, mỗi mã dùng được 1 lần và hết hạn sau 5 phút. Đây là CAPTCHA cơ bản, chủ yếu chặn script dò mật khẩu đơn giản.
+- **Phiên đăng nhập:** cookie `HttpOnly` + `SameSite=Strict`, ký HMAC và sống 8 giờ. Mọi form có CSRF token.
+- **Header bảo mật:** trang admin gửi `Cache-Control: no-store`, `X-Frame-Options: DENY` và CSP chặt.
 
 ### Gắn vào n8n
 
@@ -157,7 +183,12 @@ npx vercel login
 npx vercel
 ```
 
-Sau đó vào Project Settings → Environment Variables, thêm `PAPER_READER_API_KEY` (nên đặt, nếu không ai biết URL cũng gọi được) và tuỳ chọn `OPENALEX_MAILTO`, rồi chạy `npx vercel --prod`.
+Cấu hình trên Vercel (Project → Settings):
+
+1. **Storage → Create Database → Upstash (Redis) → Connect** vào project `playwrite-tool`. Vercel sẽ tự thêm `KV_REST_API_URL` và `KV_REST_API_TOKEN`. Nên chọn region gần `iad1` (Washington, D.C.) để rate limit nhanh. Thiếu Redis thì API key và cấu hình sẽ **mất** mỗi khi instance khởi động lại.
+2. **Environment Variables:** thêm `ADMIN_USERNAME`, `ADMIN_PASSWORD` và `SESSION_SECRET`. Tạo `SESSION_SECRET` bằng `python -c "import secrets; print(secrets.token_hex(32))"`.
+3. **Deployments → Redeploy** để biến môi trường mới có hiệu lực.
+4. Vào `/admin`, tạo API key cho từng bên thứ 3.
 
 Một số lưu ý:
 
@@ -187,6 +218,11 @@ docker run -p 8765:8765 -e PAPER_READER_API_KEY=doi-key-nay paper-reader
 paper-reader/
 ├── paper_reader.py            # lõi + CLI
 ├── server.py                  # FastAPI (local / Docker; Vercel tự nhận entrypoint này)
+├── admin.py                   # trang quản trị HTML (/admin)
+├── admin_store.py             # lưu API key / cấu hình / rate limit (Upstash Redis hoặc file JSON)
+├── security.py                # session, CAPTCHA, CSRF
+├── API_PROMPT.md              # mô tả 2 API (Search, Download by DOI) cho AI agent
+├── .env.example               # mẫu biến môi trường
 ├── serverless_chromium.py     # tải + chạy Chromium trong hàm Vercel
 ├── lib/libatomic.so.1         # thư viện cho Node driver trên Vercel
 ├── vercel.json, .vercelignore
