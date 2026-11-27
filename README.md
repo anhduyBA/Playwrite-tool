@@ -165,10 +165,9 @@ docker run -p 8765:8765 -e PAPER_READER_API_KEY=doi-key-nay paper-reader
 ```
 paper-reader/
 ├── paper_reader.py            # lõi + CLI
-├── server.py                  # FastAPI (chạy local / Docker)
+├── server.py                  # FastAPI (local / Docker; Vercel tự nhận entrypoint này)
 ├── serverless_chromium.py     # tải + chạy Chromium trong hàm Vercel
 ├── lib/libatomic.so.1         # thư viện cho Node driver trên Vercel
-├── api/index.py               # entry point cho Vercel
 ├── vercel.json, .vercelignore
 ├── Dockerfile
 ├── requirements.txt
