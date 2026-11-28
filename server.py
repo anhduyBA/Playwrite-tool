@@ -111,12 +111,46 @@ async def rate_headers(request: Request, call_next):
 # ---------------------------------------------------------------------------
 # Models
 # ---------------------------------------------------------------------------
+SORT_PATTERN = "^(relevance|citations|recent)$"
+
+
 class SearchReq(BaseModel):
     query: str
-    limit: int = Field(10, ge=1, le=50)
+    limit: int = Field(10, ge=1, le=50, description="Số kết quả tối đa lấy từ MỖI nguồn")
     sources: list[str] = ["openalex", "arxiv"]
     year_from: int | None = None
+    year_to: int | None = None
     oa_only: bool = False
+    min_citations: int | None = Field(None, ge=0)
+    types: list[str] | None = Field(None, description="Loại bài (OpenAlex): article, review, preprint, "
+                                                      "book-chapter, conference-paper…")
+    language: str | None = Field(None, description="Mã ngôn ngữ ISO, vd. en")
+    sort: str = Field("relevance", pattern=SORT_PATTERN)
+    format: str = Field("json", pattern="^(json|md)$")
+
+
+class KeywordSearchReq(BaseModel):
+    keywords: list[str | list[str]] = Field(
+        ..., min_length=1, max_length=20,
+        description='Mỗi phần tử là 1 từ/cụm từ, hoặc 1 mảng từ đồng nghĩa (OR). '
+                    'Vd. ["bearing fault", ["transfer learning", "domain adaptation"]]',
+        examples=[["bearing fault diagnosis", ["transfer learning", "domain adaptation"]]],
+    )
+    mode: str = Field("all", pattern="^(all|any)$", description="all = chứa mọi nhóm (AND); any = ít nhất 1 nhóm (OR)")
+    exclude: list[str] = Field([], max_length=20, description="Từ khoá loại trừ (NOT), vd. [\"survey\"]")
+    field: str = Field("title_abstract", pattern="^(title|title_abstract|fulltext)$",
+                       description="Tìm trong: title | title_abstract | fulltext")
+    limit: int = Field(10, ge=1, le=50, description="Tổng số kết quả trả về sau khi gộp các nguồn")
+    page: int = Field(1, ge=1, le=50)
+    sources: list[str] = ["openalex", "arxiv"]
+    year_from: int | None = None
+    year_to: int | None = None
+    oa_only: bool = False
+    min_citations: int | None = Field(None, ge=0)
+    types: list[str] | None = None
+    language: str | None = None
+    sort: str = Field("relevance", pattern=SORT_PATTERN)
+    strict: bool = Field(False, description="Chỉ giữ bài có đủ mọi nhóm từ khoá trong tiêu đề/tóm tắt")
     format: str = Field("json", pattern="^(json|md)$")
 
 
@@ -151,7 +185,7 @@ class DoiDownloadReq(BaseModel):
 @app.get("/health")
 async def health():
     return {"ok": True, "service": "paper-reader", "browser_mode": bm.mode, "docs": "/docs", "admin": "/admin",
-            "endpoints": ["/search", "/read", "/pdf", "/download", "/download/doi/{doi}"]}
+            "endpoints": ["/search", "/search/keywords", "/read", "/pdf", "/download", "/download/doi/{doi}"]}
 
 
 @app.get("/health/browser", dependencies=[Depends(require_api)])
@@ -171,8 +205,24 @@ async def health_browser():
 
 @app.post("/search", dependencies=[Depends(require_api)])
 async def search(req: SearchReq):
-    """Tìm bài báo trên OpenAlex, arXiv (và Springer nếu thêm vào sources)."""
-    data = await pr.search(req.query, req.limit, req.sources, req.year_from, req.oa_only, bm=shared_bm())
+    """Tìm tự do trên OpenAlex, arXiv (và Springer nếu thêm vào sources); kết quả gộp, bỏ trùng, xếp hạng chung."""
+    data = await pr.search(req.query, req.limit, req.sources, req.year_from, req.oa_only, bm=shared_bm(),
+                           year_to=req.year_to, sort=req.sort, min_citations=req.min_citations,
+                           types=req.types, language=req.language)
+    return PlainTextResponse(pr.to_markdown(data)) if req.format == "md" else data
+
+
+@app.post("/search/keywords", dependencies=[Depends(require_api)])
+async def search_keywords(req: KeywordSearchReq):
+    """Tìm theo danh sách từ khoá: AND/OR, nhóm từ đồng nghĩa, loại trừ, lọc năm/trích dẫn/loại bài, xếp hạng."""
+    try:
+        data = await pr.search_keywords(
+            req.keywords, req.mode, req.exclude, req.field, req.limit, req.page, req.sources, req.year_from,
+            req.year_to, req.oa_only, req.min_citations, req.types, req.language, req.sort, req.strict,
+            bm=shared_bm(),
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     return PlainTextResponse(pr.to_markdown(data)) if req.format == "md" else data
 
 

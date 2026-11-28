@@ -25,6 +25,7 @@ import argparse
 import asyncio
 import io
 import json
+import math
 import os
 import re
 import sys
@@ -186,6 +187,20 @@ class BrowserManager:
 # ---------------------------------------------------------------------------
 # SEARCH
 # ---------------------------------------------------------------------------
+SORTS = ("relevance", "citations", "recent")
+FIELDS = ("title", "title_abstract", "fulltext")
+_OA_SORT = {"relevance": None, "citations": "cited_by_count:desc", "recent": "publication_date:desc"}
+_OA_FIELD = {"title": "title", "title_abstract": "title_and_abstract", "fulltext": "fulltext"}
+_AX_SORT = {"relevance": "relevance", "citations": "relevance", "recent": "submittedDate"}
+_AX_FIELD = {"title": ("ti",), "title_abstract": ("ti", "abs"), "fulltext": ("all",)}
+# Loại bản ghi không phải bài báo khi người dùng không chỉ định `types`
+NON_PAPER_TYPES = ("dataset", "paratext", "erratum", "peer-review", "software")
+_STOPWORDS = set(
+    "a an and are as at be by for from in into is it of on or the to with using based via towards toward "
+    "new novel study approach method methods".split()
+)
+
+
 def _openalex_abstract(inv: dict | None) -> str:
     """OpenAlex lưu abstract dạng inverted index -> ghép lại thành văn bản."""
     if not inv:
@@ -194,57 +209,110 @@ def _openalex_abstract(inv: dict | None) -> str:
     return " ".join(w for _, w in sorted(pos))
 
 
+def _openalex_record(w: dict) -> dict:
+    loc = w.get("primary_location") or {}
+    src = loc.get("source") or {}
+    best = w.get("best_oa_location") or {}
+    doi = (w.get("doi") or "").replace("https://doi.org/", "") or None
+    return {
+        "source": "openalex",
+        "title": w.get("display_name"),
+        "authors": [a["author"]["display_name"] for a in w.get("authorships", [])][:15],
+        "year": w.get("publication_year"),
+        "type": w.get("type"),
+        "venue": src.get("display_name"),
+        "publisher": src.get("host_organization_name"),
+        "doi": doi,
+        "url": loc.get("landing_page_url") or (f"https://doi.org/{doi}" if doi else None),
+        "is_oa": (w.get("open_access") or {}).get("is_oa"),
+        "pdf_url": best.get("pdf_url"),
+        "cited_by": w.get("cited_by_count"),
+        "abstract": _openalex_abstract(w.get("abstract_inverted_index"))[:1500],
+    }
+
+
 async def search_openalex(
-    client: httpx.AsyncClient, query: str, limit: int, year_from: int | None, oa_only: bool
-) -> list[dict]:
+    client: httpx.AsyncClient,
+    query: str | None,
+    limit: int,
+    year_from: int | None = None,
+    oa_only: bool = False,
+    *,
+    expr: str | None = None,
+    field: str = "title_abstract",
+    year_to: int | None = None,
+    min_citations: int | None = None,
+    types: list[str] | None = None,
+    language: str | None = None,
+    sort: str = "relevance",
+    page: int = 1,
+) -> tuple[list[dict], int | None]:
+    """Trả (kết quả, tổng số bài khớp trên OpenAlex).
+    `expr` = biểu thức boolean (từ search_keywords) tìm trong `field`; không có thì tìm tự do theo `query`."""
     filters = []
+    if expr:
+        filters.append(f"{_OA_FIELD[field]}.search:{expr}")
     if year_from:
         filters.append(f"from_publication_date:{year_from}-01-01")
+    # Không lấy bản ghi ghi ngày tương lai (OpenAlex có dataset/preprint đặt ngày sai)
+    today = time.strftime("%Y-%m-%d")
+    filters.append(f"to_publication_date:{min(f'{year_to}-12-31', today) if year_to else today}")
     if oa_only:
         filters.append("is_oa:true")
-    params: dict[str, Any] = {"search": query, "per-page": min(limit, 50)}
+    if min_citations:
+        filters.append(f"cited_by_count:>{min_citations - 1}")
+    if types:
+        filters.append("type:" + "|".join(re.sub(r"[^\w\-]", "", t) for t in types))
+    else:
+        filters += [f"type:!{t}" for t in NON_PAPER_TYPES]
+    if language:
+        filters.append(f"language:{language}")
+    params: dict[str, Any] = {"per-page": min(limit, 50), "page": page}
+    if not expr:
+        params["search"] = query
     if filters:
         params["filter"] = ",".join(filters)
+    if _OA_SORT.get(sort):
+        params["sort"] = _OA_SORT[sort]
     if OPENALEX_MAILTO:
         params["mailto"] = OPENALEX_MAILTO
     r = await client.get("https://api.openalex.org/works", params=params)
     r.raise_for_status()
-    out = []
-    for w in r.json().get("results", []):
-        loc = w.get("primary_location") or {}
-        src = loc.get("source") or {}
-        best = w.get("best_oa_location") or {}
-        doi = (w.get("doi") or "").replace("https://doi.org/", "") or None
-        out.append(
-            {
-                "source": "openalex",
-                "title": w.get("display_name"),
-                "authors": [a["author"]["display_name"] for a in w.get("authorships", [])][:15],
-                "year": w.get("publication_year"),
-                "venue": src.get("display_name"),
-                "publisher": src.get("host_organization_name"),
-                "doi": doi,
-                "url": loc.get("landing_page_url") or (f"https://doi.org/{doi}" if doi else None),
-                "is_oa": (w.get("open_access") or {}).get("is_oa"),
-                "pdf_url": best.get("pdf_url"),
-                "cited_by": w.get("cited_by_count"),
-                "abstract": _openalex_abstract(w.get("abstract_inverted_index"))[:1500],
-            }
-        )
-    return out
+    j = r.json()
+    return [_openalex_record(w) for w in j.get("results", [])], (j.get("meta") or {}).get("count")
 
 
-async def search_arxiv(client: httpx.AsyncClient, query: str, limit: int) -> list[dict]:
+async def search_arxiv(
+    client: httpx.AsyncClient,
+    query: str | None,
+    limit: int,
+    *,
+    expr: str | None = None,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    sort: str = "relevance",
+    page: int = 1,
+) -> tuple[list[dict], int | None]:
+    # Tìm tự do: bắt buộc mọi từ khoá đều xuất hiện, tránh kết quả lạc đề
+    q = expr or " AND ".join(f"all:{w}" for w in re.findall(r"[\w\-]+", query or ""))
+    if year_from or year_to:
+        q = f"({q}) AND submittedDate:[{year_from or 1991}01010000 TO {year_to or 2100}12312359]"
     params = {
-        # Bắt buộc mọi từ khoá đều xuất hiện, tránh kết quả lạc đề
-        "search_query": " AND ".join(f"all:{w}" for w in re.findall(r"[\w\-]+", query)),
+        "search_query": q,
         "max_results": min(limit, 50),
-        "sortBy": "relevance",
+        "start": (page - 1) * min(limit, 50),
+        "sortBy": _AX_SORT[sort],
+        "sortOrder": "descending",
     }
     r = await client.get("https://export.arxiv.org/api/query", params=params)
     r.raise_for_status()
-    ns = {"a": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
+    ns = {
+        "a": "http://www.w3.org/2005/Atom",
+        "arxiv": "http://arxiv.org/schemas/atom",
+        "os": "http://a9.com/-/spec/opensearch/1.1/",
+    }
     root = ET.fromstring(r.text)
+    total = root.findtext("os:totalResults", None, ns)
     out = []
     for e in root.findall("a:entry", ns):
         abs_url = (e.findtext("a:id", default="", namespaces=ns) or "").strip()
@@ -257,6 +325,7 @@ async def search_arxiv(client: httpx.AsyncClient, query: str, limit: int) -> lis
                 "title": re.sub(r"\s+", " ", e.findtext("a:title", "", ns)).strip(),
                 "authors": [a.findtext("a:name", "", ns) for a in e.findall("a:author", ns)][:15],
                 "year": int((e.findtext("a:published", "", ns) or "0000")[:4] or 0) or None,
+                "type": "preprint",
                 "venue": "arXiv",
                 "publisher": "arXiv",
                 "doi": e.findtext("arxiv:doi", None, ns),
@@ -267,7 +336,7 @@ async def search_arxiv(client: httpx.AsyncClient, query: str, limit: int) -> lis
                 "abstract": re.sub(r"\s+", " ", e.findtext("a:summary", "", ns)).strip()[:1500],
             }
         )
-    return out
+    return out, int(total) if total and total.isdigit() else None
 
 
 async def search_springer(bm: BrowserManager, query: str, limit: int) -> list[dict]:
@@ -313,6 +382,176 @@ async def search_springer(bm: BrowserManager, query: str, limit: int) -> list[di
     ]
 
 
+# --- Biểu thức từ khoá ------------------------------------------------------
+def _clean_term(t: Any) -> str:
+    """Bỏ ký tự làm hỏng cú pháp truy vấn (dấu phẩy tách filter của OpenAlex, ngoặc, nháy)."""
+    t = re.sub(r'[",()\[\]{}:|]', " ", str(t))
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def keyword_groups(keywords: list) -> list[list[str]]:
+    """["a", ["b", "c"]] -> [["a"], ["b", "c"]]: mỗi nhóm là các từ đồng nghĩa (OR)."""
+    groups = []
+    for k in keywords or []:
+        alts = [c for c in map(_clean_term, k if isinstance(k, (list, tuple)) else [k]) if c]
+        if alts:
+            groups.append(alts)
+    return groups
+
+
+def _quote(t: str) -> str:
+    return f'"{t}"' if re.search(r"[\s\-/]", t) else t
+
+
+def openalex_expr(groups: list[list[str]], mode: str = "all", exclude: list[str] | None = None) -> str:
+    parts = [_quote(g[0]) if len(g) == 1 else "(" + " OR ".join(map(_quote, g)) + ")" for g in groups]
+    e = (" AND " if mode == "all" else " OR ").join(parts)
+    if exclude:
+        e = (f"({e})" if len(parts) > 1 else e) + "".join(f" NOT {_quote(t)}" for t in exclude)
+    return e
+
+
+def arxiv_expr(groups: list[list[str]], mode: str = "all", exclude: list[str] | None = None,
+               field: str = "title_abstract") -> str:
+    def term(t: str) -> str:
+        alts = [f"{p}:{_quote(t)}" for p in _AX_FIELD[field]]
+        return alts[0] if len(alts) == 1 else "(" + " OR ".join(alts) + ")"
+
+    parts = []
+    for g in groups:
+        ts = [term(t) for t in g]
+        parts.append(ts[0] if len(ts) == 1 else "(" + " OR ".join(ts) + ")")
+    e = (" AND " if mode == "all" else " OR ").join(parts)
+    if exclude:
+        e = f"({e})" + "".join(f" ANDNOT {term(t)}" for t in exclude)
+    return e
+
+
+def _query_groups(query: str) -> list[list[str]]:
+    """Tách câu tìm kiếm tự do thành từ khoá (bỏ stopword) để chấm điểm liên quan."""
+    words = [w for w in re.findall(r"[\w\-]+", (query or "").lower()) if len(w) > 2 and w not in _STOPWORDS]
+    return [[w] for w in dict.fromkeys(words)]
+
+
+# --- Gộp, chấm điểm, xếp hạng ---------------------------------------------
+def _norm(s: str | None) -> str:
+    return re.sub(r"[\W_]+", " ", (s or "").lower()).strip()
+
+
+def _matches(term: str, text: str) -> bool:
+    t = _norm(term)
+    # khớp đầu từ: "fault" khớp "faults", "learn" khớp "learning"
+    return bool(t) and re.search(r"\b" + re.escape(t), text) is not None
+
+
+def _merge(results: list[dict]) -> list[dict]:
+    """Loại trùng theo DOI / tiêu đề; bản trùng được dùng để bổ sung trường còn thiếu."""
+    index: dict[str, dict] = {}
+    out: list[dict] = []
+    for r in results:
+        keys = [k for k in ((r.get("doi") or "").lower(), re.sub(r"\W+", "", (r.get("title") or "").lower())[:80]) if k]
+        hit = next((index[k] for k in keys if k in index), None)
+        if hit is None:
+            r["found_in"] = [r["source"]]
+            out.append(r)
+            hit = r
+        else:
+            for f in ("doi", "year", "type", "venue", "publisher", "authors", "abstract", "is_oa", "pdf_url", "cited_by"):
+                if not hit.get(f) and r.get(f):
+                    hit[f] = r[f]
+            if r["source"] not in hit["found_in"]:
+                hit["found_in"].append(r["source"])
+            hit["_rank"] = min(hit["_rank"], r["_rank"])
+        for k in keys:
+            index[k] = hit
+    return out
+
+
+def _score(r: dict, groups: list[list[str]]) -> tuple[float, list[str]]:
+    title = _norm(r.get("title"))
+    body = _norm(r.get("abstract") or r.get("snippet"))
+    s, matched = 0.0, []
+    for g in groups:
+        in_title = next((t for t in g if _matches(t, title)), None)
+        hit = in_title or next((t for t in g if _matches(t, body)), None)
+        if hit:
+            matched.append(hit)
+            s += 3 if in_title else 1
+    if groups:
+        s += 4 * len(matched) / len(groups)
+    s += 2 * r["_rank"]  # thứ hạng gốc của nguồn (1 = đứng đầu)
+    s += 0.5 * min(math.log10((r.get("cited_by") or 0) + 1), 4)
+    return round(s, 2), matched
+
+
+def _finalize(
+    raw: list[dict],
+    groups: list[list[str]],
+    *,
+    sort: str = "relevance",
+    year_from: int | None = None,
+    year_to: int | None = None,
+    min_citations: int | None = None,
+    exclude: list[str] | None = None,
+    strict: bool = False,
+    limit: int | None = None,
+) -> list[dict]:
+    merged = _merge(raw)
+    out = []
+    for r in merged:
+        y = r.get("year")
+        if y and ((year_from and y < year_from) or (year_to and y > year_to)):
+            continue
+        if min_citations and (r.get("cited_by") or 0) < min_citations:
+            continue
+        text = _norm(r.get("title")) + " " + _norm(r.get("abstract") or r.get("snippet"))
+        if exclude and any(_matches(t, text) for t in exclude):
+            continue
+        r["score"], r["matched_keywords"] = _score(r, groups)
+        if strict and groups and len(r["matched_keywords"]) < len(groups):
+            continue
+        out.append(r)
+    if sort == "citations":
+        out.sort(key=lambda r: (r.get("cited_by") or -1, r["score"]), reverse=True)
+    elif sort == "recent":
+        out.sort(key=lambda r: (r.get("year") or 0, r["score"]), reverse=True)
+    else:
+        out.sort(key=lambda r: r["score"], reverse=True)
+    for r in out:
+        r.pop("_rank", None)
+    return out[:limit] if limit else out
+
+
+async def _gather(tasks: dict[str, Any]) -> tuple[list[dict], dict[str, int | None], dict[str, str]]:
+    """Chạy các nguồn song song. Mỗi task trả list hoặc (list, total)."""
+    raw: list[dict] = []
+    totals: dict[str, int | None] = {}
+    errors: dict[str, str] = {}
+    done = await asyncio.gather(*tasks.values(), return_exceptions=True)
+    for name, res in zip(tasks.keys(), done):
+        if isinstance(res, Exception):
+            errors[name] = f"{type(res).__name__}: {res}"
+            continue
+        items, total = res if isinstance(res, tuple) else (res, None)
+        if total is not None:
+            totals[name] = total
+        for r in items:
+            if r.get("error"):
+                errors[name] = r["error"]
+        items = [r for r in items if not r.get("error")]
+        n = max(len(items), 1)
+        for i, r in enumerate(items):
+            r["_rank"] = 1 - i / n
+        raw.extend(items)
+    return raw, totals, errors
+
+
+def _http_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        timeout=30, headers={"User-Agent": "paper-reader/1.0 (research tool)"}, follow_redirects=True
+    )
+
+
 async def search(
     query: str,
     limit: int = 10,
@@ -320,47 +559,123 @@ async def search(
     year_from: int | None = None,
     oa_only: bool = False,
     bm: BrowserManager | None = None,
+    *,
+    year_to: int | None = None,
+    sort: str = "relevance",
+    min_citations: int | None = None,
+    types: list[str] | None = None,
+    language: str | None = None,
 ) -> dict:
-    """Tìm paper trên nhiều nguồn song song, gộp và loại trùng theo DOI/tiêu đề."""
+    """Tìm tự do trên nhiều nguồn song song, gộp, loại trùng và xếp hạng chung.
+    `limit` = số kết quả tối đa lấy từ MỖI nguồn."""
     sources = sources or ["openalex", "arxiv"]
     own_bm = bm is None and "springer" in sources
     if own_bm:
         bm = BrowserManager()
-    errors: dict[str, str] = {}
-    results: list[dict] = []
-    async with httpx.AsyncClient(
-        timeout=30, headers={"User-Agent": "paper-reader/1.0 (research tool)"}, follow_redirects=True
-    ) as client:
+    skip_arxiv = bool(types) and "preprint" not in types
+    async with _http_client() as client:
         tasks: dict[str, Any] = {}
         if "openalex" in sources:
-            tasks["openalex"] = search_openalex(client, query, limit, year_from, oa_only)
-        if "arxiv" in sources:
-            tasks["arxiv"] = search_arxiv(client, query, limit)
+            tasks["openalex"] = search_openalex(
+                client, query, limit, year_from, oa_only, year_to=year_to, min_citations=min_citations,
+                types=types, language=language, sort=sort,
+            )
+        if "arxiv" in sources and not skip_arxiv:
+            tasks["arxiv"] = search_arxiv(client, query, limit, year_from=year_from, year_to=year_to, sort=sort)
         if "springer" in sources and bm is not None:
             tasks["springer"] = search_springer(bm, query, limit)
-        done = await asyncio.gather(*tasks.values(), return_exceptions=True)
-    if own_bm and bm:
-        await bm.close()
-    for name, res in zip(tasks.keys(), done):
-        if isinstance(res, Exception):
-            errors[name] = f"{type(res).__name__}: {res}"
-        else:
-            results.extend(res)
+        try:
+            raw, totals, errors = await _gather(tasks)
+        finally:
+            if own_bm and bm:
+                await bm.close()
+    results = _finalize(raw, _query_groups(query), sort=sort, year_from=year_from, year_to=year_to,
+                        min_citations=min_citations)
+    return {"query": query, "count": len(results), "total_available": totals, "results": results, "errors": errors}
 
-    # Loại trùng
-    seen, merged = set(), []
-    for r in results:
-        if "error" in r:
-            errors[r["source"]] = r["error"]
-            continue
-        if year_from and r.get("year") and r["year"] < year_from:
-            continue
-        key = (r.get("doi") or "").lower() or re.sub(r"\W+", "", (r.get("title") or "").lower())[:80]
-        if key in seen:
-            continue
-        seen.add(key)
-        merged.append(r)
-    return {"query": query, "count": len(merged), "results": merged, "errors": errors}
+
+async def search_keywords(
+    keywords: list,
+    mode: str = "all",
+    exclude: list[str] | None = None,
+    field: str = "title_abstract",
+    limit: int = 10,
+    page: int = 1,
+    sources: list[str] | None = None,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    oa_only: bool = False,
+    min_citations: int | None = None,
+    types: list[str] | None = None,
+    language: str | None = None,
+    sort: str = "relevance",
+    strict: bool = False,
+    bm: BrowserManager | None = None,
+) -> dict:
+    """Tìm theo danh sách từ khoá.
+    - keywords: mỗi phần tử là 1 từ/cụm từ, hoặc 1 mảng từ đồng nghĩa (nối bằng OR)
+    - mode: "all" = bài phải chứa mọi nhóm (AND), "any" = chứa ít nhất 1 nhóm (OR)
+    - exclude: từ khoá loại trừ (NOT)
+    - field: "title" | "title_abstract" | "fulltext" (fulltext chỉ OpenAlex; arXiv dùng all:)
+    - limit: tổng số kết quả trả về sau khi gộp các nguồn
+    """
+    if mode not in ("all", "any"):
+        raise ValueError("mode phải là 'all' hoặc 'any'")
+    if field not in FIELDS:
+        raise ValueError(f"field phải là một trong {FIELDS}")
+    if sort not in SORTS:
+        raise ValueError(f"sort phải là một trong {SORTS}")
+    groups = keyword_groups(keywords)
+    if not groups:
+        raise ValueError("Cần ít nhất 1 từ khoá")
+    exclude = [t for t in map(_clean_term, exclude or []) if t]
+    sources = sources or ["openalex", "arxiv"]
+    oa_e = openalex_expr(groups, mode, exclude)
+    ax_e = arxiv_expr(groups, mode, exclude, field)
+    expressions: dict[str, str] = {}
+    errors: dict[str, str] = {}
+    own_bm = bm is None and "springer" in sources
+    if own_bm:
+        bm = BrowserManager()
+    async with _http_client() as client:
+        tasks: dict[str, Any] = {}
+        if "openalex" in sources:
+            expressions["openalex"] = f"{_OA_FIELD[field]}.search:{oa_e}"
+            tasks["openalex"] = search_openalex(
+                client, None, limit, year_from, oa_only, expr=oa_e, field=field, year_to=year_to,
+                min_citations=min_citations, types=types, language=language, sort=sort, page=page,
+            )
+        if "arxiv" in sources:
+            if types and "preprint" not in types:
+                errors["arxiv"] = "bỏ qua: arXiv chỉ có preprint, không khớp bộ lọc types"
+            else:
+                expressions["arxiv"] = ax_e
+                tasks["arxiv"] = search_arxiv(client, None, limit, expr=ax_e, year_from=year_from,
+                                              year_to=year_to, sort=sort, page=page)
+        if "springer" in sources and bm is not None:
+            expressions["springer"] = oa_e
+            tasks["springer"] = search_springer(bm, oa_e, limit)
+        try:
+            raw, totals, errs = await _gather(tasks)
+        finally:
+            if own_bm and bm:
+                await bm.close()
+    errors.update(errs)
+    results = _finalize(raw, groups, sort=sort, year_from=year_from, year_to=year_to,
+                        min_citations=min_citations, exclude=exclude, strict=strict, limit=limit)
+    return {
+        "query": oa_e,
+        "keywords": groups,
+        "mode": mode,
+        "exclude": exclude,
+        "field": field,
+        "page": page,
+        "expressions": expressions,
+        "count": len(results),
+        "total_available": totals,
+        "results": results,
+        "errors": errors,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -857,11 +1172,18 @@ async def download_pdf(target: str, bm: BrowserManager | None = None, link_only:
 # ---------------------------------------------------------------------------
 def to_markdown(data: dict) -> str:
     if "results" in data:  # kết quả search
-        lines = [f"# Kết quả tìm kiếm: {data['query']} ({data['count']} bài)\n"]
+        lines = [f"# Kết quả tìm kiếm: {data['query']} ({data['count']} bài)"]
+        if data.get("total_available"):
+            lines.append(f"Tổng số bài khớp trên từng nguồn: {data['total_available']}")
+        lines.append("")
         for i, r in enumerate(data["results"], 1):
             authors = ", ".join((r.get("authors") or [])[:4])
             lines.append(f"## {i}. {r.get('title')}")
-            lines.append(f"- Nguồn: {r.get('source')} | Năm: {r.get('year')} | Venue: {r.get('venue')}")
+            lines.append(f"- Nguồn: {', '.join(r.get('found_in') or [r.get('source')])} | Năm: {r.get('year')} "
+                         f"| Loại: {r.get('type')} | Venue: {r.get('venue')}")
+            if r.get("matched_keywords") is not None:
+                lines.append(f"- Từ khoá khớp: {', '.join(r['matched_keywords']) or '(không có trong tiêu đề/tóm tắt)'}"
+                             f" | Điểm liên quan: {r.get('score')}")
             if authors:
                 lines.append(f"- Tác giả: {authors}")
             lines.append(f"- DOI: {r.get('doi')} | URL: {r.get('url')} | OA: {r.get('is_oa')} | PDF: {r.get('pdf_url')}")
@@ -917,6 +1239,26 @@ def main() -> None:
     s.add_argument("--sources", default="openalex,arxiv", help="openalex,arxiv,springer")
     s.add_argument("--year-from", type=int)
     s.add_argument("--oa-only", action="store_true", help="Chỉ lấy bài open access")
+    s.add_argument("--year-to", type=int)
+    s.add_argument("--sort", choices=SORTS, default="relevance")
+    s.add_argument("--min-citations", type=int)
+
+    k = sub.add_parser("keywords", help="Tìm theo danh sách từ khoá (AND/OR, từ đồng nghĩa, loại trừ)")
+    k.add_argument("keywords", nargs="+", help='Mỗi tham số là 1 nhóm; đồng nghĩa ngăn bằng "|", vd. "transfer learning|domain adaptation"')
+    k.add_argument("--mode", choices=["all", "any"], default="all")
+    k.add_argument("--exclude", default="", help="Từ loại trừ, ngăn bằng dấu phẩy")
+    k.add_argument("--field", choices=FIELDS, default="title_abstract")
+    k.add_argument("--limit", type=int, default=10)
+    k.add_argument("--page", type=int, default=1)
+    k.add_argument("--sources", default="openalex,arxiv")
+    k.add_argument("--year-from", type=int)
+    k.add_argument("--year-to", type=int)
+    k.add_argument("--oa-only", action="store_true")
+    k.add_argument("--min-citations", type=int)
+    k.add_argument("--types", default="", help="vd. article,review")
+    k.add_argument("--language", help="vd. en")
+    k.add_argument("--sort", choices=SORTS, default="relevance")
+    k.add_argument("--strict", action="store_true", help="Chỉ giữ bài chứa đủ mọi nhóm từ khoá trong tiêu đề/tóm tắt")
 
     r = sub.add_parser("read", help="Đọc 1 paper (URL / DOI / arXiv id)")
     r.add_argument("target")
@@ -932,7 +1274,7 @@ def main() -> None:
     d.add_argument("target")
     d.add_argument("--out", default=".", help="Thư mục lưu file (mặc định: thư mục hiện tại)")
 
-    for x in (s, r, p):
+    for x in (s, k, r, p):
         x.add_argument("--format", choices=["json", "md"], default="json")
     a = ap.parse_args()
 
@@ -948,7 +1290,13 @@ def main() -> None:
         sys.exit(0 if res.get("ok") else 1)
 
     if a.cmd == "search":
-        data = asyncio.run(search(a.query, a.limit, a.sources.split(","), a.year_from, a.oa_only))
+        data = asyncio.run(search(a.query, a.limit, a.sources.split(","), a.year_from, a.oa_only,
+                                  year_to=a.year_to, sort=a.sort, min_citations=a.min_citations))
+    elif a.cmd == "keywords":
+        data = asyncio.run(search_keywords(
+            [kw.split("|") for kw in a.keywords], a.mode, [t for t in a.exclude.split(",") if t], a.field,
+            a.limit, a.page, a.sources.split(","), a.year_from, a.year_to, a.oa_only, a.min_citations,
+            [t for t in a.types.split(",") if t] or None, a.language, a.sort, a.strict))
     elif a.cmd == "read":
         data = asyncio.run(read_paper(a.target, a.max_chars, a.pdf, a.max_refs))
     else:

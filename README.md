@@ -4,7 +4,8 @@ Tool nhỏ chạy Playwright (Chromium headless) để các AI agent trong pipel
 
 | Chức năng | Cách làm |
 |---|---|
-| `search` | OpenAlex API + arXiv API (nhanh, ổn định) và trang tìm kiếm Springer qua Playwright. Gộp kết quả, loại trùng theo DOI |
+| `search` | OpenAlex API + arXiv API (nhanh, ổn định) và trang tìm kiếm Springer qua Playwright. Gộp kết quả, loại trùng theo DOI/tiêu đề, xếp hạng chung |
+| `keywords` | Tìm theo danh sách từ khoá: AND/OR, nhóm từ đồng nghĩa, loại trừ (NOT), tìm trong tiêu đề / tiêu đề + tóm tắt / toàn văn, lọc năm, trích dẫn, loại bài, ngôn ngữ, sắp xếp, phân trang |
 | `read` | Mở paper (URL / DOI / arXiv id) bằng Chromium headless, trích metadata (`citation_*`), abstract, các section, references. Không có toàn văn HTML thì tự đọc PDF. Thiếu metadata thì bổ sung từ OpenAlex |
 | `pdf` | Tải và trích văn bản 1 file PDF công khai |
 | `download` | Tìm và tải **file PDF gốc** của bài báo (URL / DOI / arXiv id): ưu tiên PDF của nhà xuất bản, rồi các bản open access hợp pháp do OpenAlex tìm được |
@@ -30,6 +31,8 @@ python -m venv "$env:USERPROFILE\.venvs\paper-reader"
 ```powershell
 python paper_reader.py search "bearing fault diagnosis transfer learning" --limit 10 --year-from 2021 --oa-only --format md
 python paper_reader.py search "graph neural network" --sources openalex,arxiv,springer
+# Theo từ khoá: mỗi tham số là 1 nhóm, từ đồng nghĩa ngăn bằng "|"
+python paper_reader.py keywords "bearing fault" "transfer learning|domain adaptation" --exclude survey,review --year-from 2020 --sort citations --format md
 python paper_reader.py read 10.1007/s10462-023-10466-8 --format md
 python paper_reader.py read 1706.03762 --max-chars 30000
 python paper_reader.py read https://link.springer.com/article/10.1007/xxxx --pdf
@@ -49,7 +52,8 @@ Server chạy ở `http://127.0.0.1:8765`, có tài liệu Swagger ở `/docs`.
 
 | Endpoint | Body JSON |
 |---|---|
-| `POST /search` | `{"query": "...", "limit": 10, "sources": ["openalex","arxiv","springer"], "year_from": 2021, "oa_only": false, "format": "json"}` |
+| `POST /search` | `{"query": "...", "limit": 10, "sources": ["openalex","arxiv","springer"], "year_from": 2021, "year_to": 2025, "oa_only": false, "sort": "relevance", "format": "json"}` |
+| `POST /search/keywords` | **Tìm theo từ khoá**: `{"keywords": ["bearing fault", ["transfer learning","domain adaptation"]], "exclude": ["survey"], "field": "title_abstract", "mode": "all", "sort": "citations", "limit": 10}`. Chi tiết trong [API_PROMPT.md](API_PROMPT.md) |
 | `POST /read` | `{"target": "10.1007/...", "max_chars": 60000, "include_pdf": false, "max_refs": 30, "format": "md"}` |
 | `POST /pdf` | `{"url": "https://.../file.pdf", "max_chars": 60000}` |
 | `POST /download` | `{"target": "10.1038/s41586-021-03819-2", "link_only": false}` |
